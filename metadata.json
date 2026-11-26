@@ -1,0 +1,8 @@
+{
+  "name": "BLOOM — Daily V60 Coffee Brewing Ritual",
+  "description": "Mobile-first specialty Hario V60 pour-over brewing companion with interactive step-by-step live timer, recipe library, custom timeline builder, ratio calculator, brew coach, and offline coffee journal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
