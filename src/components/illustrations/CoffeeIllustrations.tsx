@@ -251,7 +251,8 @@ function computeConeGeometry(
   overallProgress: number,
   stepProg: number
 ) {
-  const isPrepare = stepType === 'prepare';
+  const isPrepare =
+    stepType === 'prepare' || stepType === 'rinse' || stepType === 'setup';
   const isBlooming = stepType === 'bloom';
   const slurryLevel = Math.min(
     1,
@@ -304,7 +305,8 @@ export const LiveBrewAnimation: React.FC<LiveBrewAnimationProps> = ({
   const ripple1Ref = React.useRef<SVGEllipseElement | null>(null);
   const ripple2Ref = React.useRef<SVGEllipseElement | null>(null);
 
-  const isPrepare = stepType === 'prepare';
+  const isPrepare =
+    stepType === 'prepare' || stepType === 'rinse' || stepType === 'setup';
   const isPouring =
     isRunning &&
     (isActivelyPouring ?? (stepType === 'pour' || stepType === 'bloom'));

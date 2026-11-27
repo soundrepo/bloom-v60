@@ -26,6 +26,8 @@ import type {
 
 const STEP_TYPES: Array<{ value: StepType; label: string }> = [
   { value: 'prepare', label: 'Prepare' },
+  { value: 'rinse', label: 'Rinse' },
+  { value: 'setup', label: 'Setup' },
   { value: 'bloom', label: 'Bloom' },
   { value: 'pour', label: 'Pour' },
   { value: 'wait', label: 'Wait' },

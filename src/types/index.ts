@@ -66,6 +66,7 @@ export type TasteFeedbackTag =
 export type RecipeDifficulty = 'Beginner' | 'Intermediate' | 'Advanced';
 
 export type RecipeCategory =
+  | 'Champion'
   | 'Beginner'
   | 'Intermediate'
   | 'Advanced'
@@ -77,6 +78,8 @@ export type RecipeCategory =
 
 export type StepType =
   | 'prepare'
+  | 'rinse'
+  | 'setup'
   | 'bloom'
   | 'pour'
   | 'wait'
@@ -226,6 +229,7 @@ export interface TimerStepProgress {
 }
 
 export type TimerStatus = 'idle' | 'running' | 'paused' | 'completed';
+export type BrewTimerPhase = 'rinse' | 'setup' | 'pour' | 'wait' | 'idle';
 
 export interface TimerSnapshot {
   status: TimerStatus;
@@ -235,6 +239,9 @@ export interface TimerSnapshot {
   stepRemainingMs: number;
   stepProgressRatio: number;
   isPreparingStep: boolean;
+  isTimedStep: boolean;
+  isCountdownActive: boolean;
+  timerPhase: BrewTimerPhase;
   liveWaterMl: number;
   previousStepCumulativeGrams: number;
   awaitingManualConfirmation: boolean;

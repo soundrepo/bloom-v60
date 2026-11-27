@@ -4,7 +4,12 @@ import type {
   PersistedTimerState,
   TimerSnapshot,
 } from '../types';
-import { computeStepPourMetrics } from './pourAnimation';
+import {
+  computeStepPourMetrics,
+  getBrewTimerPhase,
+  isSetupOrRinseStep,
+  stepRequiresTimer,
+} from './pourAnimation';
 
 export interface TimerEngineOptions {
   recipeId: string;
@@ -13,6 +18,7 @@ export interface TimerEngineOptions {
   now?: () => number;
   onStepChange?: (stepIndex: number, step: BrewStep) => void;
   onCountdownTick?: (secondsLeft: number) => void;
+  onWaitStepZero?: (stepIndex: number, step: BrewStep) => void;
   onComplete?: (finalElapsedMs: number) => void;
 }
 
@@ -21,9 +27,10 @@ export interface TimerEngineOptions {
  *
  * Key domain rules:
  * 1. Elapsed time is always computed from real timestamps (never interval ticks).
- * 2. Preparation steps (`type === 'prepare'`, e.g. rinse paper & add grounds)
- *    never start the brew timer; the timer begins at 00:00 only when water is
- *    first poured (or waiting/brewing after pouring begins).
+ * 2. Rinse, setup, and preparation phases (`prepare`, `rinse`, `setup`, or 0g
+ *    rinse/setup steps) NEVER initiate the brew timer or step countdown; the
+ *    timer starts at 00:00 only when entering an active timed step (`pour`,
+ *    `bloom`, `wait`, `swirl`, `stir`, `observe`, or `drawdown`).
  * 3. During active pouring steps (`waterToAddGrams > 0`), `liveWaterMl` smoothly
  *    increases from the previous cumulative target up to the current step target.
  *    During non-pour waiting/swirl/drawdown steps, the timer keeps running while
@@ -42,9 +49,11 @@ export class BrewTimerEngine {
   private confirmedPourGrams = 0;
   private guidedMode: GuidedMode;
   private lastCountdownSpoken: number | null = null;
+  private zeroNotifiedStepIndex: number | null = null;
 
   private readonly onStepChange?: (stepIndex: number, step: BrewStep) => void;
   private readonly onCountdownTick?: (secondsLeft: number) => void;
+  private readonly onWaitStepZero?: (stepIndex: number, step: BrewStep) => void;
   private readonly onComplete?: (finalElapsedMs: number) => void;
 
   constructor(options: TimerEngineOptions) {
@@ -54,21 +63,30 @@ export class BrewTimerEngine {
     this.now = options.now ?? (() => Date.now());
     this.onStepChange = options.onStepChange;
     this.onCountdownTick = options.onCountdownTick;
+    this.onWaitStepZero = options.onWaitStepZero;
     this.onComplete = options.onComplete;
   }
 
-  private isPrepareStep(index: number): boolean {
-    return this.steps[index]?.type === 'prepare';
+  private isNonTimedStep(index: number): boolean {
+    return !stepRequiresTimer(this.steps[index]);
   }
 
-  private findFirstBrewStepIndex(): number {
-    const idx = this.steps.findIndex((s) => s.type !== 'prepare');
-    return idx >= 0 ? idx : 0;
+  private hasTimedStepBefore(index: number): boolean {
+    for (let i = 0; i < index; i += 1) {
+      if (stepRequiresTimer(this.steps[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public canActivateTimer(): boolean {
+    return stepRequiresTimer(this.steps[this.currentStepIndex]);
   }
 
   public getElapsedMs(): number {
-    if (this.isPrepareStep(this.currentStepIndex) && this.accumulatedElapsedMs === 0) {
-      return 0;
+    if (this.isNonTimedStep(this.currentStepIndex)) {
+      return this.accumulatedElapsedMs;
     }
     if (this.status === 'running' && this.lastResumedEpochMs !== null) {
       const delta = Math.max(0, this.now() - this.lastResumedEpochMs);
@@ -78,27 +96,20 @@ export class BrewTimerEngine {
   }
 
   /**
-   * Starts the brew timer.
-   * If currently on a preparation step (`type === 'prepare'`), advances to the
-   * first pouring/active step before starting the clock at 00:00 so prep time
-   * never contaminates extraction time.
+   * Explicitly prevents activation during `'rinse'` or `'setup'` steps so the
+   * user's manual progression is respected and automated countdown remains paused.
+   * Only initiates the timer when the current step is an active `'pour'` or `'wait'` phase.
    */
   public start(): TimerSnapshot {
     if (this.status === 'completed') {
       this.reset();
     }
 
-    if (this.isPrepareStep(this.currentStepIndex)) {
-      const firstBrewIdx = this.findFirstBrewStepIndex();
-      this.currentStepIndex = firstBrewIdx;
-      this.accumulatedElapsedMs = 0;
-      this.stepStartedAtElapsedMs = 0;
-      this.lastCountdownSpoken = null;
-
-      // If every step in a malformed recipe is 'prepare', stay idle without starting clock
-      if (this.isPrepareStep(this.currentStepIndex)) {
-        return this.getSnapshot();
-      }
+    if (this.isNonTimedStep(this.currentStepIndex)) {
+      // Explicitly block timer initiation during rinse/setup/non-timed phases
+      this.lastResumedEpochMs = null;
+      this.status = this.accumulatedElapsedMs > 0 ? 'paused' : 'idle';
+      return this.getSnapshot();
     }
 
     if (this.status !== 'running') {
@@ -122,8 +133,10 @@ export class BrewTimerEngine {
 
   public resume(): TimerSnapshot {
     if (this.status === 'paused') {
-      if (this.isPrepareStep(this.currentStepIndex)) {
-        return this.start();
+      if (this.isNonTimedStep(this.currentStepIndex)) {
+        // Keep timer paused during rinse/setup phases until user manually advances
+        this.lastResumedEpochMs = null;
+        return this.getSnapshot();
       }
       this.status = 'running';
       this.lastResumedEpochMs = this.now();
@@ -139,6 +152,7 @@ export class BrewTimerEngine {
     this.stepStartedAtElapsedMs = 0;
     this.confirmedPourGrams = 0;
     this.lastCountdownSpoken = null;
+    this.zeroNotifiedStepIndex = null;
     return this.getSnapshot();
   }
 
@@ -153,8 +167,8 @@ export class BrewTimerEngine {
   }
 
   public markCurrentPourComplete(): TimerSnapshot {
-    if (this.isPrepareStep(this.currentStepIndex)) {
-      return this.start();
+    if (this.isNonTimedStep(this.currentStepIndex)) {
+      return this.nextStep();
     }
     const step = this.steps[this.currentStepIndex];
     if (step) {
@@ -169,24 +183,36 @@ export class BrewTimerEngine {
   public nextStep(): TimerSnapshot {
     const currentStep = this.steps[this.currentStepIndex];
 
-    // Leaving a prepare step transitions into active brewing: do not start clock if
-    // the next step is also a prepare step; otherwise start clock right at 00:00.
-    if (currentStep?.type === 'prepare') {
+    // Leaving a rinse/setup/prepare phase: advance one step at a time.
+    // Keep the timer idle while still in rinse/setup; only initiate the clock
+    // once entering a pour/bloom/wait step that requires timing.
+    if (this.isNonTimedStep(this.currentStepIndex)) {
       if (this.currentStepIndex >= this.steps.length - 1) {
-        return this.getSnapshot();
+        return this.accumulatedElapsedMs > 0 ? this.finish() : this.getSnapshot();
       }
       this.currentStepIndex += 1;
       this.lastCountdownSpoken = null;
-      if (this.isPrepareStep(this.currentStepIndex)) {
+      this.zeroNotifiedStepIndex = null;
+
+      if (this.isNonTimedStep(this.currentStepIndex)) {
+        this.lastResumedEpochMs = null;
+        if (this.accumulatedElapsedMs === 0) {
+          this.status = 'idle';
+        }
+        if (this.steps[this.currentStepIndex]) {
+          this.onStepChange?.(this.currentStepIndex, this.steps[this.currentStepIndex]);
+        }
         return this.getSnapshot();
       }
-      this.accumulatedElapsedMs = 0;
-      this.stepStartedAtElapsedMs = 0;
+
+      this.stepStartedAtElapsedMs = this.accumulatedElapsedMs;
       this.status = 'running';
       this.lastResumedEpochMs = this.now();
       this.onStepChange?.(this.currentStepIndex, this.steps[this.currentStepIndex]);
       return this.getSnapshot();
     }
+
+    const currentElapsed = this.getElapsedMs();
 
     if (currentStep && currentStep.cumulativeTargetGrams > this.confirmedPourGrams) {
       this.confirmedPourGrams = currentStep.cumulativeTargetGrams;
@@ -197,8 +223,23 @@ export class BrewTimerEngine {
     }
 
     this.currentStepIndex += 1;
-    this.stepStartedAtElapsedMs = this.getElapsedMs();
     this.lastCountdownSpoken = null;
+    this.zeroNotifiedStepIndex = null;
+
+    if (this.isNonTimedStep(this.currentStepIndex)) {
+      this.accumulatedElapsedMs = currentElapsed;
+      this.lastResumedEpochMs = null;
+      this.stepStartedAtElapsedMs = currentElapsed;
+      if (this.status === 'running') {
+        this.status = 'paused';
+      }
+      if (this.steps[this.currentStepIndex]) {
+        this.onStepChange?.(this.currentStepIndex, this.steps[this.currentStepIndex]);
+      }
+      return this.getSnapshot();
+    }
+
+    this.stepStartedAtElapsedMs = currentElapsed;
     this.onStepChange?.(this.currentStepIndex, this.steps[this.currentStepIndex]);
     return this.getSnapshot();
   }
@@ -207,20 +248,32 @@ export class BrewTimerEngine {
     if (this.currentStepIndex <= 0) {
       return this.getSnapshot();
     }
+    const currentElapsed = this.getElapsedMs();
     this.currentStepIndex -= 1;
     this.lastCountdownSpoken = null;
+    this.zeroNotifiedStepIndex = null;
 
-    if (this.isPrepareStep(this.currentStepIndex)) {
-      // Stepping back to preparation pauses/resets timer before pour
-      this.status = 'idle';
-      this.accumulatedElapsedMs = 0;
-      this.lastResumedEpochMs = null;
-      this.stepStartedAtElapsedMs = 0;
-      this.confirmedPourGrams = 0;
+    if (this.isNonTimedStep(this.currentStepIndex)) {
+      if (!this.hasTimedStepBefore(this.currentStepIndex)) {
+        // Returning to pre-brew rinse/setup resets cleanly before brewing starts
+        this.status = 'idle';
+        this.accumulatedElapsedMs = 0;
+        this.lastResumedEpochMs = null;
+        this.stepStartedAtElapsedMs = 0;
+        this.confirmedPourGrams = 0;
+      } else {
+        this.accumulatedElapsedMs = currentElapsed;
+        this.lastResumedEpochMs = null;
+        this.stepStartedAtElapsedMs = currentElapsed;
+        this.status = 'paused';
+      }
+      if (this.steps[this.currentStepIndex]) {
+        this.onStepChange?.(this.currentStepIndex, this.steps[this.currentStepIndex]);
+      }
       return this.getSnapshot();
     }
 
-    this.stepStartedAtElapsedMs = this.getElapsedMs();
+    this.stepStartedAtElapsedMs = currentElapsed;
     const prevTarget =
       this.currentStepIndex > 0
         ? this.steps[this.currentStepIndex - 1].cumulativeTargetGrams
@@ -248,12 +301,13 @@ export class BrewTimerEngine {
 
   /**
    * Synchronizes current step and countdown state against the real elapsed timestamp.
+   * Never advances time or fires countdown alerts during rinse or setup phases.
    */
   public sync(): TimerSnapshot {
     if (
       this.status !== 'running' ||
       this.steps.length === 0 ||
-      this.isPrepareStep(this.currentStepIndex)
+      this.isNonTimedStep(this.currentStepIndex)
     ) {
       return this.getSnapshot();
     }
@@ -262,10 +316,18 @@ export class BrewTimerEngine {
     let step = this.steps[this.currentStepIndex];
 
     if (this.guidedMode === 'auto') {
-      while (step && !step.requiresManualConfirm && step.type !== 'prepare') {
+      while (step && !step.requiresManualConfirm && stepRequiresTimer(step)) {
         const stepDurationMs = step.durationSec * 1000;
         const stepEndMs = this.stepStartedAtElapsedMs + stepDurationMs;
         if (stepDurationMs > 0 && elapsedMs >= stepEndMs) {
+          if (
+            getBrewTimerPhase(step) === 'wait' &&
+            this.zeroNotifiedStepIndex !== this.currentStepIndex
+          ) {
+            this.zeroNotifiedStepIndex = this.currentStepIndex;
+            this.onWaitStepZero?.(this.currentStepIndex, step);
+          }
+
           this.confirmedPourGrams = Math.max(
             this.confirmedPourGrams,
             step.cumulativeTargetGrams
@@ -276,7 +338,19 @@ export class BrewTimerEngine {
           this.currentStepIndex += 1;
           this.stepStartedAtElapsedMs = stepEndMs;
           this.lastCountdownSpoken = null;
+          this.zeroNotifiedStepIndex = null;
           step = this.steps[this.currentStepIndex];
+
+          if (!stepRequiresTimer(step)) {
+            this.accumulatedElapsedMs = stepEndMs;
+            this.lastResumedEpochMs = null;
+            this.status = 'paused';
+            if (step) {
+              this.onStepChange?.(this.currentStepIndex, step);
+            }
+            break;
+          }
+
           this.onStepChange?.(this.currentStepIndex, step);
         } else {
           break;
@@ -284,15 +358,29 @@ export class BrewTimerEngine {
       }
     }
 
-    if (step && step.durationSec > 0) {
+    if (
+      this.status === 'running' &&
+      step &&
+      stepRequiresTimer(step) &&
+      step.durationSec > 0
+    ) {
       const remainingMs = Math.max(
         0,
         this.stepStartedAtElapsedMs + step.durationSec * 1000 - elapsedMs
       );
-      const secLeft = Math.ceil(remainingMs / 1000);
-      if (secLeft >= 1 && secLeft <= 3 && secLeft !== this.lastCountdownSpoken) {
-        this.lastCountdownSpoken = secLeft;
-        this.onCountdownTick?.(secLeft);
+      if (
+        remainingMs === 0 &&
+        getBrewTimerPhase(step) === 'wait' &&
+        this.zeroNotifiedStepIndex !== this.currentStepIndex
+      ) {
+        this.zeroNotifiedStepIndex = this.currentStepIndex;
+        this.onWaitStepZero?.(this.currentStepIndex, step);
+      } else {
+        const secLeft = Math.ceil(remainingMs / 1000);
+        if (secLeft >= 1 && secLeft <= 3 && secLeft !== this.lastCountdownSpoken) {
+          this.lastCountdownSpoken = secLeft;
+          this.onCountdownTick?.(secLeft);
+        }
       }
     }
 
@@ -301,25 +389,36 @@ export class BrewTimerEngine {
 
   public getSnapshot(): TimerSnapshot {
     const step = this.steps[this.currentStepIndex];
-    const isPreparingStep = this.isPrepareStep(this.currentStepIndex);
+    const timerPhase = getBrewTimerPhase(step);
+    const isTimedStep = timerPhase === 'pour' || timerPhase === 'wait';
+    const isPreparingStep = !isTimedStep;
+    const isPreBrewSetup =
+      isSetupOrRinseStep(step) && !this.hasTimedStepBefore(this.currentStepIndex);
     const previousStepCumulativeGrams =
       this.currentStepIndex > 0
         ? this.steps[this.currentStepIndex - 1]?.cumulativeTargetGrams ?? 0
         : 0;
 
-    const elapsedMs = isPreparingStep ? 0 : this.getElapsedMs();
-    const stepDurationMs = step ? step.durationSec * 1000 : 0;
+    const elapsedMs = isPreBrewSetup ? 0 : this.getElapsedMs();
+    const stepDurationMs = isTimedStep && step ? step.durationSec * 1000 : 0;
     const stepElapsedMs = isPreparingStep
       ? 0
       : Math.max(0, elapsedMs - this.stepStartedAtElapsedMs);
     const stepRemainingMs =
-      stepDurationMs > 0 ? Math.max(0, stepDurationMs - stepElapsedMs) : 0;
+      isTimedStep && stepDurationMs > 0
+        ? Math.max(0, stepDurationMs - stepElapsedMs)
+        : 0;
     const stepProgressRatio =
       isPreparingStep || this.status === 'idle'
         ? 0
         : stepDurationMs > 0
         ? Math.min(1, stepElapsedMs / stepDurationMs)
         : 1;
+    const isCountdownActive =
+      isTimedStep &&
+      this.status === 'running' &&
+      stepDurationMs > 0 &&
+      stepRemainingMs > 0;
 
     const totalWaterMl =
       this.steps[this.steps.length - 1]?.cumulativeTargetGrams ?? 250;
@@ -334,7 +433,7 @@ export class BrewTimerEngine {
     const liveWaterMl = pourMetrics.displayWaterMl;
 
     const awaitingManualConfirmation =
-      !isPreparingStep &&
+      isTimedStep &&
       this.status === 'running' &&
       Boolean(step) &&
       ((this.guidedMode === 'timeline' && stepDurationMs > 0 && stepRemainingMs === 0) ||
@@ -348,6 +447,9 @@ export class BrewTimerEngine {
       stepRemainingMs,
       stepProgressRatio,
       isPreparingStep,
+      isTimedStep,
+      isCountdownActive,
+      timerPhase,
       liveWaterMl,
       previousStepCumulativeGrams,
       awaitingManualConfirmation,
@@ -385,6 +487,13 @@ export class BrewTimerEngine {
     this.stepStartedAtElapsedMs = Math.max(0, state.stepStartedAtElapsedMs);
     this.confirmedPourGrams = Math.max(0, state.confirmedPourGrams);
     this.guidedMode = state.guidedMode;
+
+    // Never restore an active running timer onto a rinse or setup phase
+    if (this.isNonTimedStep(this.currentStepIndex) && this.status === 'running') {
+      this.lastResumedEpochMs = null;
+      this.status = this.accumulatedElapsedMs > 0 ? 'paused' : 'idle';
+    }
+
     return this.sync();
   }
 }

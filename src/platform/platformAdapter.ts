@@ -75,15 +75,39 @@ export const platformAdapter = {
     }
   },
 
-  vibrate(pattern: number | number[], enabled: boolean): void {
-    if (!enabled || typeof navigator === 'undefined') return;
+  isVibrationSupported(): boolean {
+    return typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function';
+  },
+
+  vibrate(pattern: number | number[], enabled: boolean): boolean {
+    if (!enabled || typeof navigator === 'undefined') return false;
     if (typeof navigator.vibrate === 'function') {
       try {
-        navigator.vibrate(pattern);
+        return Boolean(navigator.vibrate(pattern));
       } catch {
         // Not supported or blocked
       }
     }
+    return false;
+  },
+
+  /**
+   * Triggers tuned short haptic pulses via the browser Vibration API:
+   * - 'step': crisp 35ms pulse when transitioning to a new brew step
+   * - 'wait-zero': crisp double pulse when a 'wait' step timer reaches 00:00
+   * - 'complete': celebratory brew completion pattern
+   */
+  triggerHaptic(
+    kind: 'step' | 'wait-zero' | 'complete',
+    enabled: boolean
+  ): boolean {
+    const pattern: number | number[] =
+      kind === 'step'
+        ? 35
+        : kind === 'wait-zero'
+        ? [40, 30, 40]
+        : [60, 40, 90];
+    return this.vibrate(pattern, enabled);
   },
 
   playTone(

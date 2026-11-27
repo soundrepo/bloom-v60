@@ -3,6 +3,7 @@ import type { BrewStep, TimerSnapshot } from '../types';
 import {
   computeStepPourMetrics,
   dampValue,
+  stepRequiresTimer,
   type StepPourMetrics,
 } from '../engine/pourAnimation';
 import type { BrewTimerEngine } from '../engine/timerEngine';
@@ -64,8 +65,9 @@ export function useSmoothPourProgress({
         confirmedPourGrams: snap.confirmedPourGrams,
       });
 
+      const isTimedStep = !snap.isPreparingStep && stepRequiresTimer(step);
       const stepProgressRatio =
-        snap.isPreparingStep || snap.status === 'idle'
+        !isTimedStep || snap.status === 'idle'
           ? 0
           : step && step.durationSec > 0
           ? Math.min(1, Math.max(0, snap.stepElapsedMs / (step.durationSec * 1000)))
@@ -187,7 +189,9 @@ export function useSmoothPourProgress({
           Math.abs(frame.exactLiveWaterMl - target.exactLiveWaterMl) > 0.05);
 
       if (
-        (liveSnap.status === 'running' && !liveSnap.isPreparingStep) ||
+        (liveSnap.status === 'running' &&
+          liveSnap.isTimedStep &&
+          !liveSnap.isPreparingStep) ||
         stillSettling
       ) {
         rafId = requestAnimationFrame(stepFrame);

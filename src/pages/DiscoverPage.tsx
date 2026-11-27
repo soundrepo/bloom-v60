@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Check,
   Copy,
@@ -19,11 +19,20 @@ import {
   formatTimeMMSS,
   scaleRecipe,
 } from '../engine/calculations';
+import {
+  buildCollectionSummaries,
+  getCollectionById,
+  isRecipeCollectionId,
+  matchesCollection,
+  type RecipeCollectionId,
+} from '../engine/collections';
+import { CollectionsShelf } from '../components/discover/CollectionsShelf';
 import { RecipeIllustration } from '../components/illustrations/CoffeeIllustrations';
 import type { Recipe, RecipeCategory } from '../types';
 
 const FILTER_OPTIONS: Array<'All' | 'Favourites' | 'My Recipes' | RecipeCategory> = [
   'All',
+  'Champion',
   'Favourites',
   'My Recipes',
   'Beginner',
@@ -55,6 +64,7 @@ export const DiscoverPage: React.FC = () => {
     markLastUsedRecipe,
   } = useBloom();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<(typeof FILTER_OPTIONS)[number]>('All');
@@ -64,9 +74,37 @@ export const DiscoverPage: React.FC = () => {
   const [showCompareModal, setShowCompareModal] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  const rawCollectionParam = searchParams.get('collection');
+  const activeCollectionId: RecipeCollectionId | null = isRecipeCollectionId(
+    rawCollectionParam
+  )
+    ? rawCollectionParam
+    : null;
+  const activeCollection = useMemo(
+    () => getCollectionById(activeCollectionId),
+    [activeCollectionId]
+  );
+
+  const collectionSummaries = useMemo(
+    () => buildCollectionSummaries(recipes),
+    [recipes]
+  );
+
+  const handleSelectCollection = (nextId: RecipeCollectionId | null) => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextId) {
+      nextParams.set('collection', nextId);
+      setCategory('All');
+    } else {
+      nextParams.delete('collection');
+    }
+    setSearchParams(nextParams, { replace: true });
+  };
+
   const filteredRecipes = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = recipes.filter((r) => {
+      if (!matchesCollection(r, activeCollection)) return false;
       if (category === 'Favourites' && !r.isFavorite) return false;
       if (category === 'My Recipes' && r.provenance !== 'user-created') return false;
       if (
@@ -101,7 +139,7 @@ export const DiscoverPage: React.FC = () => {
       // Recommended: user-created & favourites bubble gently while keeping authentic order
       return Number(Boolean(b.isFavorite)) - Number(Boolean(a.isFavorite));
     });
-  }, [recipes, search, category, sortBy]);
+  }, [recipes, activeCollection, search, category, sortBy]);
 
   const verifiedRecipes = useMemo(
     () => filteredRecipes.filter((r) => r.provenance !== 'user-created'),
@@ -371,6 +409,13 @@ export const DiscoverPage: React.FC = () => {
         </div>
       )}
 
+      {/* Curated Profile Collections */}
+      <CollectionsShelf
+        summaries={collectionSummaries}
+        activeCollectionId={activeCollectionId}
+        onSelectCollection={handleSelectCollection}
+      />
+
       {/* Search & Sort Controls */}
       <div className="flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1">
@@ -448,6 +493,7 @@ export const DiscoverPage: React.FC = () => {
               onClick={() => {
                 setSearch('');
                 setCategory('All');
+                handleSelectCollection(null);
               }}
               className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F5F0E7] dark:bg-[#2E2520] text-sm font-semibold"
             >
@@ -485,10 +531,13 @@ export const DiscoverPage: React.FC = () => {
             <section className="space-y-4">
               <div className="flex items-baseline justify-between">
                 <h2 className="font-display text-2xl font-semibold text-[#30231D] dark:text-[#FFFBF5]">
-                  Published V60 Methods
+                  {activeCollection
+                    ? activeCollection.title
+                    : 'Published V60 Methods'}
                 </h2>
                 <span className="text-xs font-mono tabular-nums text-[#8B7C70]">
-                  {verifiedRecipes.length} methods
+                  {verifiedRecipes.length}{' '}
+                  {verifiedRecipes.length === 1 ? 'method' : 'methods'}
                 </span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

@@ -13,10 +13,25 @@ import {
   validateRecipeDraft,
 } from './calculations';
 import { BrewTimerEngine } from './timerEngine';
-import { computeStepPourMetrics, dampValue, easePourFlow } from './pourAnimation';
+import {
+  computeStepPourMetrics,
+  dampValue,
+  easePourFlow,
+  getBrewTimerPhase,
+  isSetupOrRinseStep,
+  stepRequiresTimer,
+} from './pourAnimation';
 import { generateBrewCoachRecommendation } from './brewCoach';
+import {
+  buildCollectionSummaries,
+  getCollectionById,
+  getCollectionsForRecipe,
+  getRecipesForCollection,
+  isRecipeCollectionId,
+  RECIPE_COLLECTIONS,
+} from './collections';
 import { SEED_RECIPES } from '../data/seedRecipes';
-import type { BrewSessionLog, BrewStep } from '../types';
+import type { BrewSessionLog, BrewStep, Recipe } from '../types';
 
 test('ratio calculator computes accurate water, dose, and ratio', () => {
   assert.equal(calculateWaterFromDoseAndRatio(20, 16), 320);
@@ -98,6 +113,38 @@ test('recipe scaling adjusts pour steps without rounding drift', () => {
     scaled.steps[scaled.steps.length - 1].cumulativeTargetGrams,
     288
   );
+});
+
+test('all seeded recipes including Barista & Brewers Cup champion recipes pass validation and water-sum integrity', () => {
+  assert.ok(SEED_RECIPES.length >= 12, `Expected >= 12 seed recipes, got ${SEED_RECIPES.length}`);
+  const championRecipes = SEED_RECIPES.filter((r) => r.categories.includes('Champion'));
+  assert.ok(championRecipes.length >= 8, `Expected >= 8 champion recipes, got ${championRecipes.length}`);
+
+  for (const recipe of SEED_RECIPES) {
+    const validation = validateRecipeDraft({
+      name: recipe.name,
+      coffeeDoseGrams: recipe.coffeeDoseGrams,
+      totalWaterGrams: recipe.totalWaterGrams,
+      waterTempC: recipe.waterTempC,
+      steps: recipe.steps,
+    });
+    assert.equal(
+      validation.valid,
+      true,
+      `Recipe "${recipe.name}" failed validation: ${validation.errors.join('; ')}`
+    );
+
+    let running = 0;
+    for (const step of recipe.steps) {
+      running += step.waterToAddGrams;
+      assert.equal(
+        step.cumulativeTargetGrams,
+        running,
+        `Recipe "${recipe.name}" step "${step.title}" cumulative mismatch`
+      );
+    }
+    assert.equal(running, recipe.totalWaterGrams, `Recipe "${recipe.name}" total water mismatch`);
+  }
 });
 
 test('recipe validation catches empty fields, water mismatch, and invalid ranges', () => {
@@ -235,20 +282,29 @@ test('BrewTimerEngine does not run clock during prepare step and increases liveW
     now: () => fakeClock,
   });
 
-  // Initially on prepare step: timer must stay 00:00 and liveWaterMl = 0 even as wall clock moves
+  // Initially on prepare/rinse step: timer must stay 00:00 and liveWaterMl = 0 even as wall clock moves
   const initialSnap = engine.getSnapshot();
   assert.equal(initialSnap.isPreparingStep, true);
+  assert.equal(initialSnap.timerPhase, 'rinse');
   assert.equal(initialSnap.elapsedMs, 0);
   assert.equal(initialSnap.liveWaterMl, 0);
+
+  // Calling start() directly during rinse/prepare must explicitly refuse activation and keep step 0
+  const blockedStart = engine.start();
+  assert.equal(blockedStart.currentStepIndex, 0);
+  assert.equal(blockedStart.status, 'idle');
+  assert.equal(blockedStart.isCountdownActive, false);
+  assert.equal(blockedStart.elapsedMs, 0);
 
   fakeClock += 20_000;
   const stillPrepSnap = engine.sync();
   assert.equal(stillPrepSnap.elapsedMs, 0);
   assert.equal(stillPrepSnap.liveWaterMl, 0);
 
-  // Advancing out of prepare (or pressing Start) enters Step 1 (Spiral bloom, 40ml) and starts timer at 00:00
-  const startedPour = engine.start();
+  // Manually advancing out of rinse/prepare enters Step 1 (Spiral bloom, 40ml, phase 'pour') and starts timer at 00:00
+  const startedPour = engine.nextStep();
   assert.equal(startedPour.isPreparingStep, false);
+  assert.equal(startedPour.timerPhase, 'pour');
   assert.equal(startedPour.currentStepIndex, 1);
   assert.equal(startedPour.status, 'running');
   assert.equal(startedPour.elapsedMs, 0);
@@ -265,6 +321,226 @@ test('BrewTimerEngine does not run clock during prepare step and increases liveW
   const endBloomPour = engine.sync();
   assert.equal(endBloomPour.elapsedMs, 15_000);
   assert.equal(endBloomPour.liveWaterMl, 40);
+});
+
+test('BrewTimerEngine explicitly blocks activation during rinse/setup phases and only initiates on pour/wait steps via manual progression', () => {
+  let fakeClock = 50_000;
+  const countdownTicks: number[] = [];
+
+  const stepsWithRinseAndSetup: BrewStep[] = [
+    {
+      id: 'rinse-1',
+      order: 1,
+      type: 'rinse',
+      title: 'Rinse filter paper',
+      instruction: 'Pre-wet paper filter and warm carafe.',
+      startTimeSec: 0,
+      durationSec: 15, // Non-zero duration must still NEVER activate countdown
+      waterToAddGrams: 0,
+      cumulativeTargetGrams: 0,
+    },
+    {
+      id: 'setup-2',
+      order: 2,
+      type: 'setup',
+      title: 'Add coffee grounds & tare',
+      instruction: 'Dose 15g coffee, level the bed, and tare scale.',
+      startTimeSec: 0,
+      durationSec: 10, // Non-zero duration must still NEVER activate countdown
+      waterToAddGrams: 0,
+      cumulativeTargetGrams: 0,
+    },
+    {
+      id: 'pour-3',
+      order: 3,
+      type: 'pour',
+      title: 'Bloom pour',
+      instruction: 'Pour 45g evenly to saturate coffee bed.',
+      startTimeSec: 0,
+      durationSec: 10,
+      pourDurationSec: 10,
+      waterToAddGrams: 45,
+      cumulativeTargetGrams: 45,
+    },
+    {
+      id: 'wait-4',
+      order: 4,
+      type: 'wait',
+      title: 'Bloom wait',
+      instruction: 'Wait while coffee degasses.',
+      startTimeSec: 10,
+      durationSec: 30,
+      waterToAddGrams: 0,
+      cumulativeTargetGrams: 45,
+    },
+  ];
+
+  // Verify explicit phase classifier directly
+  assert.equal(getBrewTimerPhase(stepsWithRinseAndSetup[0]), 'rinse');
+  assert.equal(isSetupOrRinseStep(stepsWithRinseAndSetup[0]), true);
+  assert.equal(stepRequiresTimer(stepsWithRinseAndSetup[0]), false);
+  assert.equal(getBrewTimerPhase(stepsWithRinseAndSetup[1]), 'setup');
+  assert.equal(isSetupOrRinseStep(stepsWithRinseAndSetup[1]), true);
+  assert.equal(stepRequiresTimer(stepsWithRinseAndSetup[1]), false);
+  assert.equal(getBrewTimerPhase(stepsWithRinseAndSetup[2]), 'pour');
+  assert.equal(stepRequiresTimer(stepsWithRinseAndSetup[2]), true);
+  assert.equal(getBrewTimerPhase(stepsWithRinseAndSetup[3]), 'wait');
+  assert.equal(stepRequiresTimer(stepsWithRinseAndSetup[3]), true);
+
+  const engine = new BrewTimerEngine({
+    recipeId: 'custom-rinse-setup',
+    steps: stepsWithRinseAndSetup,
+    guidedMode: 'auto',
+    now: () => fakeClock,
+    onCountdownTick: (sec) => countdownTicks.push(sec),
+  });
+
+  // Phase 1 (rinse): idle at 00:00, start() explicitly refused, no countdown active
+  assert.equal(engine.canActivateTimer(), false);
+  const rinseSnap = engine.start();
+  assert.equal(rinseSnap.currentStepIndex, 0);
+  assert.equal(rinseSnap.timerPhase, 'rinse');
+  assert.equal(rinseSnap.status, 'idle');
+  assert.equal(rinseSnap.isPreparingStep, true);
+  assert.equal(rinseSnap.isTimedStep, false);
+  assert.equal(rinseSnap.isCountdownActive, false);
+  assert.equal(rinseSnap.elapsedMs, 0);
+  assert.equal(rinseSnap.stepRemainingMs, 0);
+
+  // Advance clock 13 seconds during rinse (would be in 3..1s countdown window if active)
+  fakeClock += 13_000;
+  const rinseAfterWait = engine.sync();
+  assert.equal(rinseAfterWait.elapsedMs, 0);
+  assert.equal(rinseAfterWait.stepRemainingMs, 0);
+  assert.equal(rinseAfterWait.isCountdownActive, false);
+  assert.deepEqual(countdownTicks, []);
+
+  // Manual progression rinse -> setup: timer STILL blocked even if start() is called
+  const setupSnap = engine.nextStep();
+  assert.equal(setupSnap.currentStepIndex, 1);
+  assert.equal(setupSnap.timerPhase, 'setup');
+  assert.equal(setupSnap.status, 'idle');
+  assert.equal(setupSnap.isPreparingStep, true);
+  assert.equal(setupSnap.isCountdownActive, false);
+  assert.equal(setupSnap.elapsedMs, 0);
+  assert.equal(setupSnap.stepRemainingMs, 0);
+
+  const blockedSetupStart = engine.start();
+  assert.equal(blockedSetupStart.currentStepIndex, 1);
+  assert.equal(blockedSetupStart.status, 'idle');
+
+  fakeClock += 8_000;
+  const setupAfterWait = engine.sync();
+  assert.equal(setupAfterWait.elapsedMs, 0);
+  assert.equal(setupAfterWait.stepRemainingMs, 0);
+  assert.deepEqual(countdownTicks, []);
+
+  // Manual progression setup -> pour: timer initiates cleanly at 00:00 and activates countdown!
+  const pourSnap = engine.nextStep();
+  assert.equal(pourSnap.currentStepIndex, 2);
+  assert.equal(pourSnap.timerPhase, 'pour');
+  assert.equal(pourSnap.status, 'running');
+  assert.equal(pourSnap.isPreparingStep, false);
+  assert.equal(pourSnap.isTimedStep, true);
+  assert.equal(pourSnap.isCountdownActive, true);
+  assert.equal(pourSnap.elapsedMs, 0);
+  assert.equal(pourSnap.stepRemainingMs, 10_000);
+
+  // Advance 8s into 10s pour: 2s left -> triggers countdown tick
+  fakeClock += 8_000;
+  const pourNearEnd = engine.sync();
+  assert.equal(pourNearEnd.elapsedMs, 8_000);
+  assert.equal(pourNearEnd.stepRemainingMs, 2_000);
+  assert.deepEqual(countdownTicks, [2]);
+
+  // Advance 3s more (total 11s): auto-advances into 'wait' step and keeps timer + countdown active
+  fakeClock += 3_000;
+  const waitSnap = engine.sync();
+  assert.equal(waitSnap.currentStepIndex, 3);
+  assert.equal(waitSnap.timerPhase, 'wait');
+  assert.equal(waitSnap.status, 'running');
+  assert.equal(waitSnap.isTimedStep, true);
+  assert.equal(waitSnap.isCountdownActive, true);
+  assert.equal(waitSnap.elapsedMs, 11_000);
+  assert.equal(waitSnap.stepRemainingMs, 29_000);
+  assert.equal(waitSnap.liveWaterMl, 45);
+});
+
+test('BrewTimerEngine fires step transition and wait-step-zero callbacks cleanly for haptic pulses', () => {
+  let fakeClock = 100_000;
+  const stepChanges: string[] = [];
+  const waitZeroEvents: string[] = [];
+
+  const steps: BrewStep[] = [
+    {
+      id: 'rinse-1',
+      order: 1,
+      type: 'rinse',
+      title: 'Rinse paper',
+      instruction: 'Rinse filter.',
+      startTimeSec: 0,
+      durationSec: 0,
+      waterToAddGrams: 0,
+      cumulativeTargetGrams: 0,
+    },
+    {
+      id: 'pour-2',
+      order: 2,
+      type: 'pour',
+      title: 'Bloom pour',
+      instruction: 'Pour 45g.',
+      startTimeSec: 0,
+      durationSec: 10,
+      pourDurationSec: 10,
+      waterToAddGrams: 45,
+      cumulativeTargetGrams: 45,
+    },
+    {
+      id: 'wait-3',
+      order: 3,
+      type: 'wait',
+      title: 'Bloom wait',
+      instruction: 'Wait 20s.',
+      startTimeSec: 10,
+      durationSec: 20,
+      waterToAddGrams: 0,
+      cumulativeTargetGrams: 45,
+    },
+  ];
+
+  const engine = new BrewTimerEngine({
+    recipeId: 'haptic-test',
+    steps,
+    guidedMode: 'timeline',
+    now: () => fakeClock,
+    onStepChange: (_idx, step) => stepChanges.push(step.id),
+    onWaitStepZero: (_idx, step) => waitZeroEvents.push(step.id),
+  });
+
+  // Step 0 (rinse) -> Step 1 (pour) triggers step change callback
+  engine.nextStep();
+  assert.deepEqual(stepChanges, ['pour-2']);
+
+  // Reaching zero on a 'pour' step must NOT fire onWaitStepZero
+  fakeClock += 11_000;
+  engine.sync();
+  assert.deepEqual(waitZeroEvents, []);
+
+  // Transition to 'wait' step fires step change callback
+  engine.nextStep();
+  assert.deepEqual(stepChanges, ['pour-2', 'wait-3']);
+
+  // Midway through 20s wait: still no zero callback
+  fakeClock += 15_000;
+  engine.sync();
+  assert.deepEqual(waitZeroEvents, []);
+
+  // Wait step reaches zero (20s elapsed in wait step): fires onWaitStepZero exactly once
+  fakeClock += 5_000;
+  engine.sync();
+  fakeClock += 2_000;
+  engine.sync(); // Repeated sync must NOT duplicate haptic pulse
+  assert.deepEqual(waitZeroEvents, ['wait-3']);
 });
 
 test('pourAnimation computes smooth progressive scaling, step pour progress, and frame-rate-independent damping', () => {
@@ -511,3 +787,61 @@ test('Brew Coach generates tailored offline recommendations & conservative advic
   assert.ok(advice.primaryChange.toLowerCase().includes('one variable'));
   assert.equal(formatTimeMMSS(185), '03:05');
 });
+
+test('curated Collections categorize recipes by profile with full seed coverage and dynamic custom matching', () => {
+  assert.equal(RECIPE_COLLECTIONS.length, 4);
+  assert.equal(isRecipeCollectionId('fruit-forward'), true);
+  assert.equal(isRecipeCollectionId('classic-balanced'), true);
+  assert.equal(isRecipeCollectionId('barista-championship'), true);
+  assert.equal(isRecipeCollectionId('floral-clarity'), true);
+  assert.equal(isRecipeCollectionId('unknown-collection'), false);
+
+  const fruitForward = getRecipesForCollection(SEED_RECIPES, 'fruit-forward');
+  assert.equal(fruitForward.length, 5);
+  assert.ok(fruitForward.every((r) => r.flavourProfile.includes('Fruity')));
+
+  const classicBalanced = getRecipesForCollection(SEED_RECIPES, 'classic-balanced');
+  assert.equal(classicBalanced.length, 4);
+  assert.ok(classicBalanced.some((r) => r.id === 'hario-classic-v60'));
+  assert.ok(classicBalanced.some((r) => r.id === 'rao-classic-v60'));
+
+  const champions = getRecipesForCollection(SEED_RECIPES, 'barista-championship');
+  assert.equal(champions.length, 9);
+  assert.ok(champions.every((r) => r.categories.includes('Champion')));
+
+  const floral = getRecipesForCollection(SEED_RECIPES, 'floral-clarity');
+  assert.equal(floral.length, 5);
+  assert.ok(floral.every((r) => r.flavourProfile.includes('Floral')));
+
+  // Every seeded recipe belongs to at least one curated collection
+  for (const recipe of SEED_RECIPES) {
+    const matched = getCollectionsForRecipe(recipe);
+    assert.ok(
+      matched.length >= 1,
+      `Recipe "${recipe.name}" is not included in any collection`
+    );
+  }
+
+  // Summaries report accurate counts, average brew times, and preview creators
+  const summaries = buildCollectionSummaries(SEED_RECIPES);
+  assert.equal(summaries.length, 4);
+  const fruitSummary = summaries.find((s) => s.collection.id === 'fruit-forward')!;
+  assert.equal(fruitSummary.recipeCount, 5);
+  assert.ok(fruitSummary.avgBrewTimeSec > 100);
+  assert.ok(fruitSummary.previewCreators.length >= 2);
+  assert.equal(getCollectionById('fruit-forward')?.title, 'Fruit-Forward');
+
+  // User-created custom recipe with Fruity + Balanced profile automatically joins both collections
+  const customRecipe: Recipe = {
+    ...SEED_RECIPES[0],
+    id: 'user-custom-1',
+    name: 'My Juicy Ethiopian Pour',
+    creator: 'You',
+    provenance: 'user-created',
+    categories: ['Multi-pour'],
+    flavourProfile: ['Fruity', 'Balanced'],
+  };
+  const customCollections = getCollectionsForRecipe(customRecipe).map((c) => c.id);
+  assert.deepEqual(customCollections, ['fruit-forward', 'classic-balanced']);
+});
+

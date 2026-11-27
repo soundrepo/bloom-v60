@@ -1,4 +1,67 @@
-import type { BrewStep, TimerStatus } from '../types';
+import type { BrewStep, BrewTimerPhase, StepType, TimerStatus } from '../types';
+
+const RINSE_TYPES = new Set<StepType>(['rinse']);
+const SETUP_TYPES = new Set<StepType>(['prepare', 'setup']);
+const POUR_TYPES = new Set<StepType>(['pour', 'bloom']);
+const WAIT_TYPES = new Set<StepType>(['wait', 'swirl', 'stir', 'observe', 'drawdown']);
+
+const RINSE_TITLE_PATTERN =
+  /\b(rinse|pre-?wet|wet\s+(?:the\s+)?(?:paper|filter))\b/i;
+const SETUP_TITLE_PATTERN =
+  /\b(setup|set\s*up|add\s+grounds?|dose\s+coffee|tare\s+(?:the\s+)?scale|prepare|prep)\b/i;
+
+/**
+ * Classifies any recipe step into an explicit brewing timer phase:
+ * - `'rinse'` / `'setup'`: pre-brew or manual preparation steps (timer & countdown strictly blocked).
+ * - `'pour'` / `'wait'`: active brewing phases that require the timer & countdown.
+ * - `'idle'`: terminal or un-timed steps (e.g. `'finish'` or 0g/0s).
+ */
+export function getBrewTimerPhase(step: BrewStep | undefined): BrewTimerPhase {
+  if (!step) return 'idle';
+
+  if (RINSE_TYPES.has(step.type)) {
+    return 'rinse';
+  }
+  if (SETUP_TYPES.has(step.type)) {
+    return RINSE_TITLE_PATTERN.test(step.title) ? 'rinse' : 'setup';
+  }
+
+  // Guard custom recipes that label a 0g step as rinse or setup regardless of dropdown type
+  if (step.waterToAddGrams <= 0) {
+    if (RINSE_TITLE_PATTERN.test(step.title)) {
+      return 'rinse';
+    }
+    if (SETUP_TITLE_PATTERN.test(step.title)) {
+      return 'setup';
+    }
+  }
+
+  if (POUR_TYPES.has(step.type) && (step.waterToAddGrams > 0 || step.durationSec > 0)) {
+    return 'pour';
+  }
+  if (WAIT_TYPES.has(step.type) && step.durationSec > 0) {
+    return 'wait';
+  }
+  return 'idle';
+}
+
+/**
+ * Returns true when a step represents a rinse or setup phase where
+ * neither the brew timer nor the automated countdown should activate.
+ */
+export function isSetupOrRinseStep(step: BrewStep | undefined): boolean {
+  const phase = getBrewTimerPhase(step);
+  return phase === 'rinse' || phase === 'setup';
+}
+
+/**
+ * Returns true ONLY when the step phase is `'pour'` or `'wait'`.
+ * Rinse, setup, and non-timed phases always return false.
+ */
+export function stepRequiresTimer(step: BrewStep | undefined): boolean {
+  const phase = getBrewTimerPhase(step);
+  return phase === 'pour' || phase === 'wait';
+}
 
 export interface StepPourMetrics {
   /** Continuous floating-point water volume in ml (never integer-stepped). */
@@ -40,7 +103,7 @@ export interface StepPourMetricsInput {
  *    or full `durationSec` for continuous steady pours).
  */
 export function getStepPourDurationSec(step: BrewStep): number {
-  if (step.type === 'prepare' || step.waterToAddGrams <= 0 || step.durationSec <= 0) {
+  if (isSetupOrRinseStep(step) || step.waterToAddGrams <= 0 || step.durationSec <= 0) {
     return 0;
   }
 
@@ -117,7 +180,7 @@ export function computeStepPourMetrics(input: StepPourMetricsInput): StepPourMet
 
   const safeTotal = Math.max(1, totalWaterMl);
 
-  if (!step || step.type === 'prepare') {
+  if (!step || isSetupOrRinseStep(step)) {
     return {
       exactLiveWaterMl: 0,
       displayWaterMl: 0,

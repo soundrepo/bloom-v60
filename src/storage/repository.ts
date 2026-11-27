@@ -47,11 +47,20 @@ class WebIndexedDBRepository implements IStorageRepository {
       if (existingRecipeCount === 0) {
         await bloomDB.recipes.bulkPut(SEED_RECIPES);
       } else {
-        // Ensure all core source-verified seed recipes exist if missing
+        // Ensure all core source-verified seed recipes exist and carry updated categories
         for (const seed of SEED_RECIPES) {
           const exists = await bloomDB.recipes.get(seed.id);
           if (!exists) {
             await bloomDB.recipes.put(seed);
+          } else if (
+            exists.provenance !== 'user-created' &&
+            seed.categories.includes('Champion') &&
+            !exists.categories.includes('Champion')
+          ) {
+            await bloomDB.recipes.put({
+              ...exists,
+              categories: ['Champion', ...exists.categories],
+            });
           }
         }
       }

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
+  BookOpen,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -10,6 +11,9 @@ import {
   Scale,
   SkipForward,
   Star,
+  Timer,
+  TimerOff,
+  Vibrate,
   Volume2,
   VolumeX,
   MessageSquare,
@@ -23,6 +27,7 @@ import {
   scaleRecipe,
 } from '../engine/calculations';
 import { BrewTimerEngine } from '../engine/timerEngine';
+import { getBrewTimerPhase, stepRequiresTimer } from '../engine/pourAnimation';
 import { platformAdapter, type WakeLockHandle } from '../platform/platformAdapter';
 import { storageRepository } from '../storage/repository';
 import {
@@ -37,6 +42,9 @@ import type {
   TasteFeedbackTag,
   TimerSnapshot,
 } from '../types';
+
+const TIMER_ARC_RADIUS = 28;
+const TIMER_ARC_CIRCUMFERENCE = 2 * Math.PI * TIMER_ARC_RADIUS;
 
 const TASTE_FEEDBACK_OPTIONS: TasteFeedbackTag[] = [
   'Too sour',
@@ -92,6 +100,9 @@ export const LiveBrewPage: React.FC = () => {
 
   const [soundEnabled, setSoundEnabled] = useState(preferences.soundEnabled);
   const [voiceEnabled, setVoiceEnabled] = useState(preferences.voiceEnabled);
+  const [vibrationEnabled, setVibrationEnabled] = useState(
+    preferences.vibrationEnabled
+  );
   const [guidedMode, setGuidedMode] = useState<GuidedMode>(
     preferences.preferredGuidedMode
   );
@@ -101,25 +112,33 @@ export const LiveBrewPage: React.FC = () => {
   const [manualScaleValue, setManualScaleValue] = useState('');
   const [restoredNotice, setRestoredNotice] = useState(false);
 
-  // Refs to avoid tearing down engine on audio toggle changes
+  // Refs to avoid tearing down engine on audio/haptic toggle changes
   const soundRef = useRef(soundEnabled);
   const voiceRef = useRef(voiceEnabled);
-  const vibRef = useRef(preferences.vibrationEnabled);
+  const vibRef = useRef(vibrationEnabled);
   soundRef.current = soundEnabled;
   voiceRef.current = voiceEnabled;
-  vibRef.current = preferences.vibrationEnabled;
+  vibRef.current = vibrationEnabled;
 
   const engineRef = useRef<BrewTimerEngine | null>(null);
   const wakeLockRef = useRef<WakeLockHandle | null>(null);
+
+  const initialStep = activeRecipe?.steps[0];
+  const initialTimerPhase = getBrewTimerPhase(initialStep);
+  const initialRequiresTimer =
+    initialTimerPhase === 'pour' || initialTimerPhase === 'wait';
 
   const [snapshot, setSnapshot] = useState<TimerSnapshot>({
     status: 'idle',
     elapsedMs: 0,
     currentStepIndex: 0,
     stepElapsedMs: 0,
-    stepRemainingMs: (activeRecipe?.steps[0]?.durationSec ?? 0) * 1000,
+    stepRemainingMs: initialRequiresTimer ? (initialStep?.durationSec ?? 0) * 1000 : 0,
     stepProgressRatio: 0,
-    isPreparingStep: activeRecipe?.steps[0]?.type === 'prepare',
+    isPreparingStep: !initialRequiresTimer,
+    isTimedStep: initialRequiresTimer,
+    isCountdownActive: false,
+    timerPhase: initialTimerPhase,
     liveWaterMl: 0,
     previousStepCumulativeGrams: 0,
     awaitingManualConfirmation: false,
@@ -135,6 +154,8 @@ export const LiveBrewPage: React.FC = () => {
   const [personalNotes, setPersonalNotes] = useState('');
   const [nextTimeAdjustment, setNextTimeAdjustment] = useState('');
   const [savedToJournal, setSavedToJournal] = useState(false);
+  const [savedEntryId, setSavedEntryId] = useState<string | null>(null);
+  const [journalDirty, setJournalDirty] = useState(false);
 
   const recipeSignature = activeRecipe
     ? `${activeRecipe.id}:${activeRecipe.coffeeDoseGrams}:${activeRecipe.totalWaterGrams}:${activeRecipe.steps.length}`
@@ -151,7 +172,7 @@ export const LiveBrewPage: React.FC = () => {
       guidedMode: preferences.preferredGuidedMode,
       onStepChange: (_idx, step) => {
         platformAdapter.playTone('step', soundRef.current);
-        platformAdapter.vibrate([45, 30, 45], vibRef.current);
+        platformAdapter.triggerHaptic('step', vibRef.current);
         const waterCue =
           step.waterToAddGrams > 0
             ? `Pour ${step.waterToAddGrams} grams, to ${step.cumulativeTargetGrams} grams total.`
@@ -161,9 +182,17 @@ export const LiveBrewPage: React.FC = () => {
       onCountdownTick: () => {
         platformAdapter.playTone('countdown', soundRef.current);
       },
+      onWaitStepZero: (_idx, step) => {
+        platformAdapter.playTone('step', soundRef.current);
+        platformAdapter.triggerHaptic('wait-zero', vibRef.current);
+        platformAdapter.speak(
+          `${step.title} complete. Ready for the next step.`,
+          voiceRef.current
+        );
+      },
       onComplete: () => {
         platformAdapter.playTone('complete', soundRef.current);
-        platformAdapter.vibrate([80, 40, 120], vibRef.current);
+        platformAdapter.triggerHaptic('complete', vibRef.current);
         platformAdapter.speak(
           'Beautifully brewed! Your V60 is complete.',
           voiceRef.current
@@ -200,11 +229,15 @@ export const LiveBrewPage: React.FC = () => {
     };
   }, [recipeSignature]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Manage Screen Wake Lock while running
+  // Manage Screen Wake Lock only while actively running a pour or wait phase
   useEffect(() => {
     let cancelled = false;
+    const isActivelyTimed =
+      snapshot.status === 'running' &&
+      snapshot.isTimedStep &&
+      !snapshot.isPreparingStep;
     const acquire = async () => {
-      if (snapshot.status === 'running') {
+      if (isActivelyTimed) {
         const handle = await platformAdapter.requestWakeLock();
         if (!cancelled) {
           wakeLockRef.current = handle;
@@ -222,12 +255,19 @@ export const LiveBrewPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [snapshot.status]);
+  }, [snapshot.status, snapshot.isTimedStep, snapshot.isPreparingStep]);
 
-  // Reliable timestamp polling loop + visibilitychange resync (handles backgrounding/screen lock)
+  // Reliable timestamp polling loop + visibilitychange resync.
+  // Explicitly disabled during rinse/setup phases so automated countdown stays paused
+  // until the user manually progresses into an active pour or wait step.
   useEffect(() => {
     let rafId = 0;
     let lastPaint = 0;
+
+    const isActivelyTimed =
+      snapshot.status === 'running' &&
+      snapshot.isTimedStep &&
+      !snapshot.isPreparingStep;
 
     const tick = (ts: number) => {
       const engine = engineRef.current;
@@ -239,12 +279,18 @@ export const LiveBrewPage: React.FC = () => {
           storageRepository.savePersistedTimerState(engine.serialize());
         }
       }
-      if (engineRef.current?.getSnapshot().status === 'running') {
+      const latest = engineRef.current?.getSnapshot();
+      if (
+        latest &&
+        latest.status === 'running' &&
+        latest.isTimedStep &&
+        !latest.isPreparingStep
+      ) {
         rafId = requestAnimationFrame(tick);
       }
     };
 
-    if (snapshot.status === 'running') {
+    if (isActivelyTimed) {
       rafId = requestAnimationFrame(tick);
     }
 
@@ -252,7 +298,7 @@ export const LiveBrewPage: React.FC = () => {
       if (document.visibilityState === 'visible' && engineRef.current) {
         const synced = engineRef.current.sync();
         setSnapshot(synced);
-        if (synced.status === 'running') {
+        if (synced.status === 'running' && synced.isTimedStep && !synced.isPreparingStep) {
           const handle = await platformAdapter.requestWakeLock();
           wakeLockRef.current = handle;
           setWakeLockActive(handle.active);
@@ -265,7 +311,7 @@ export const LiveBrewPage: React.FC = () => {
       cancelAnimationFrame(rafId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [snapshot.status]);
+  }, [snapshot.status, snapshot.isTimedStep, snapshot.isPreparingStep]);
 
   // Dedicated 60fps requestAnimationFrame driver for progressive water volume scaling & liquid visuals
   const { subscribeFrame } = useSmoothPourProgress({
@@ -277,16 +323,23 @@ export const LiveBrewPage: React.FC = () => {
     reducedMotion: preferences.reducedMotion,
   });
 
-  // 60fps rAF update for the active segmented step progress bar (accurate 0% on idle/prepare)
+  // 60fps rAF update for the active segmented step progress bar & circular timer arc (accurate 0% on idle/rinse/setup)
   const activeSegmentRef = useRef<HTMLDivElement | null>(null);
+  const timerArcRef = useRef<SVGCircleElement | null>(null);
   useEffect(() => {
     return subscribeFrame((frame) => {
-      if (!activeSegmentRef.current) return;
       const ratio =
         snapshot.isPreparingStep || snapshot.status === 'idle'
           ? 0
           : Math.max(0, Math.min(1, frame.stepProgressRatio));
-      activeSegmentRef.current.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      if (activeSegmentRef.current) {
+        activeSegmentRef.current.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      }
+      if (timerArcRef.current) {
+        const dashOffset = TIMER_ARC_CIRCUMFERENCE * (1 - ratio);
+        timerArcRef.current.style.strokeDashoffset = dashOffset.toFixed(2);
+        timerArcRef.current.setAttribute('data-progress', ratio.toFixed(3));
+      }
     });
   }, [
     subscribeFrame,
@@ -330,7 +383,17 @@ export const LiveBrewPage: React.FC = () => {
   const handlePrimaryAction = () => {
     const engine = engineRef.current;
     if (!engine) return;
-    if (snapshot.status === 'idle') {
+    if (snapshot.isPreparingStep) {
+      // Advance step-by-step through rinse/setup phases; the timer only initiates
+      // once entering a pour/bloom/wait step that requires timing.
+      const next = engine.nextStep();
+      setSnapshot(next);
+      storageRepository.savePersistedTimerState(
+        next.status === 'running' || next.status === 'paused'
+          ? engine.serialize()
+          : null
+      );
+    } else if (snapshot.status === 'idle') {
       const next = engine.start();
       setSnapshot(next);
       storageRepository.savePersistedTimerState(engine.serialize());
@@ -364,6 +427,8 @@ export const LiveBrewPage: React.FC = () => {
     const next = engine.reset();
     setSnapshot(next);
     setSavedToJournal(false);
+    setSavedEntryId(null);
+    setJournalDirty(false);
     setTasteFeedback([]);
     setFlavourNotes('');
     setPersonalNotes('');
@@ -418,20 +483,28 @@ export const LiveBrewPage: React.FC = () => {
     setTasteFeedback((prev) =>
       prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
     );
+    if (savedToJournal) setJournalDirty(true);
   };
 
   const advice = getConservativeAdjustmentAdvice(tasteFeedback);
 
-  // Actual drawdown duration approximation (time spent on final step or 25% of brew if skipped early)
-  const actualTotalSec = Math.max(1, Math.round(snapshot.elapsedMs / 1000));
+  // Exact elapsed brew time in seconds & drawdown approximation
+  const actualTotalSec = Math.max(0, Math.round(snapshot.elapsedMs / 1000));
   const lastStepStart =
     activeRecipe.steps[activeRecipe.steps.length - 1]?.startTimeSec ?? 0;
   const actualDrawdownSec = Math.max(
     1,
     actualTotalSec > lastStepStart
       ? actualTotalSec - lastStepStart
-      : Math.round(actualTotalSec * 0.3)
+      : Math.round(Math.max(1, actualTotalSec) * 0.3)
   );
+  const timeDeltaSec = actualTotalSec - activeRecipe.estimatedBrewTimeSec;
+  const timeComparisonLabel =
+    Math.abs(timeDeltaSec) <= 5
+      ? 'Right on target'
+      : timeDeltaSec > 0
+      ? `+${timeDeltaSec}s vs target`
+      : `${timeDeltaSec}s vs target`;
 
   const handleSaveToJournal = async () => {
     const originLabel =
@@ -439,8 +512,9 @@ export const LiveBrewPage: React.FC = () => {
         ? coffeeConfig.beanSnapshot.customOrigin || 'Custom Origin'
         : coffeeConfig.beanSnapshot.origin;
 
+    const entryId = savedEntryId ?? `brew-${Date.now()}`;
     const entry: BrewSessionLog = {
-      id: `brew-${Date.now()}`,
+      id: entryId,
       brewedAt: new Date().toISOString(),
       recipeId: activeRecipe.id,
       recipeName: activeRecipe.name,
@@ -457,7 +531,7 @@ export const LiveBrewPage: React.FC = () => {
       grindSize: coffeeConfig.grindSize,
       grinderBrand: coffeeConfig.grinderBrand,
       grinderSetting: coffeeConfig.grinderSetting,
-      totalBrewTimeSec: actualTotalSec,
+      totalBrewTimeSec: Math.max(1, actualTotalSec),
       actualDrawdownSec,
       rating,
       tasteFeedback,
@@ -468,34 +542,68 @@ export const LiveBrewPage: React.FC = () => {
     };
 
     await saveJournalLog(entry);
+    setSavedEntryId(entryId);
     setSavedToJournal(true);
+    setJournalDirty(false);
   };
 
   // ===========================================================================
-  // BREWING COMPLETE & RATING SCREEN
+  // BREWING COMPLETE SUMMARY & JOURNAL SAVE VIEW
   // ===========================================================================
   if (snapshot.status === 'completed') {
-    return (
-      <div className="min-h-dvh bg-[#F5F0E7] dark:bg-[#191411] px-4 py-6 sm:py-10">
-        <div className="max-w-2xl mx-auto space-y-6">
-          <div className="rounded-3xl bg-[#FFFBF5] dark:bg-[#241D19] border border-[#30231D]/10 dark:border-[#F5EFE6]/10 p-6 sm:p-8 text-center space-y-3">
-            <BrewCompleteIllustration className="w-36 h-36 mx-auto" />
-            <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#30231D] dark:text-[#FFFBF5]">
-              Beautifully brewed!
-            </h1>
-            <p className="text-sm text-[#8B7C70] dark:text-[#B7A99C]">
-              {activeRecipe.name} · {coffeeConfig.beanSnapshot.name || 'Your V60 Cup'}
-            </p>
+    const saveButtonLabel = !savedToJournal
+      ? 'Save to Journal'
+      : journalDirty
+      ? 'Update Journal Entry'
+      : 'Saved to Journal';
 
-            {/* Complete Summary Grid */}
-            <div className="mt-5 pt-5 border-t border-[#30231D]/10 dark:border-[#F5EFE6]/10 grid grid-cols-2 sm:grid-cols-5 gap-3.5 text-left text-xs">
-              <div>
+    return (
+      <div
+        data-testid="brew-summary-view"
+        className="min-h-dvh bg-[#F5F0E7] dark:bg-[#191411] text-[#30231D] dark:text-[#F5EFE6] px-4 py-5 sm:py-9 pb-safe"
+      >
+        <div className="max-w-2xl mx-auto space-y-5">
+          {/* HERO BREW SUMMARY CARD (Total Time Elapsed + Immediate Save to Journal above the fold) */}
+          <section className="rounded-3xl bg-[#FFFBF5] dark:bg-[#241D19] border border-[#30231D]/10 dark:border-[#F5EFE6]/10 p-5 sm:p-7 text-center space-y-4">
+            <div className="space-y-2">
+              <BrewCompleteIllustration className="w-24 h-24 sm:w-28 sm:h-28 mx-auto" />
+              <p className="text-[11px] font-semibold tracking-widest uppercase text-[#899783]">
+                All {activeRecipe.steps.length} steps complete
+              </p>
+              <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#30231D] dark:text-[#FFFBF5]">
+                Beautifully brewed!
+              </h1>
+              <p className="text-sm text-[#8B7C70] dark:text-[#B7A99C]">
+                {activeRecipe.name} · {coffeeConfig.beanSnapshot.name || 'Your V60 Cup'}
+              </p>
+            </div>
+
+            {/* Featured Total Time Elapsed Panel */}
+            <div className="rounded-2xl bg-[#F5F0E7] dark:bg-[#2E2520] px-4 py-4 space-y-1">
+              <p className="text-[11px] font-semibold tracking-wide uppercase text-[#8B7C70]">
+                Total Time Elapsed
+              </p>
+              <p
+                data-testid="summary-total-time"
+                className="font-mono text-4xl sm:text-5xl font-bold tabular-nums text-[#C97852] leading-none"
+              >
+                {formatTimeMMSS(actualTotalSec)}
+              </p>
+              <p className="text-xs text-[#8B7C70] dark:text-[#B7A99C] pt-0.5">
+                Target {formatTimeMMSS(activeRecipe.estimatedBrewTimeSec)} ·{' '}
+                {timeComparisonLabel}
+              </p>
+            </div>
+
+            {/* Key Brew Metrics Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 text-left text-xs">
+              <div className="rounded-xl bg-[#F5F0E7]/65 dark:bg-[#2E2520]/60 px-3 py-2.5">
                 <span className="text-[#8B7C70] block">Coffee / Water</span>
                 <span className="font-mono font-semibold tabular-nums text-sm whitespace-nowrap">
-                  {activeRecipe.coffeeDoseGrams}g / {activeRecipe.totalWaterGrams}g
+                  {activeRecipe.coffeeDoseGrams}g / {activeRecipe.totalWaterGrams}ml
                 </span>
               </div>
-              <div>
+              <div className="rounded-xl bg-[#F5F0E7]/65 dark:bg-[#2E2520]/60 px-3 py-2.5">
                 <span className="text-[#8B7C70] block">Ratio · Temp</span>
                 <span className="font-mono font-semibold tabular-nums text-sm whitespace-nowrap">
                   1:{activeRecipe.ratio} ·{' '}
@@ -505,35 +613,84 @@ export const LiveBrewPage: React.FC = () => {
                   )}
                 </span>
               </div>
-              <div>
-                <span className="text-[#8B7C70] block">Total Time</span>
-                <span className="font-mono font-semibold tabular-nums text-sm text-[#C97852]">
-                  {formatTimeMMSS(actualTotalSec)}
-                </span>
-              </div>
-              <div>
+              <div className="rounded-xl bg-[#F5F0E7]/65 dark:bg-[#2E2520]/60 px-3 py-2.5">
                 <span className="text-[#8B7C70] block">Drawdown</span>
                 <span className="font-mono font-semibold tabular-nums text-sm">
                   {formatTimeMMSS(actualDrawdownSec)}
                 </span>
               </div>
-              <div className="col-span-2 sm:col-span-1">
+              <div className="rounded-xl bg-[#F5F0E7]/65 dark:bg-[#2E2520]/60 px-3 py-2.5">
                 <span className="text-[#8B7C70] block">Grind</span>
                 <span className="font-semibold text-sm whitespace-nowrap">
                   {coffeeConfig.grindSize}
                 </span>
               </div>
             </div>
-          </div>
 
-          {/* Taste Feedback & Rating Form */}
-          <div className="rounded-3xl bg-[#FFFBF5] dark:bg-[#241D19] border border-[#30231D]/10 dark:border-[#F5EFE6]/10 p-6 space-y-5">
+            {/* Immediate Save to Journal & Quick Actions */}
+            {savedToJournal && !journalDirty && (
+              <div
+                role="status"
+                data-testid="summary-saved-banner"
+                className="rounded-2xl bg-[#899783]/18 text-[#30231D] dark:text-[#FFFBF5] px-4 py-3 text-sm font-medium flex items-center justify-between gap-3"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Check className="w-4 h-4 text-[#899783] shrink-0" />
+                  Saved to your Brewing Journal!
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/journal')}
+                  className="text-xs font-semibold text-[#C97852] underline whitespace-nowrap"
+                >
+                  View Journal
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                data-testid="summary-save-journal-btn"
+                disabled={savedToJournal && !journalDirty}
+                onClick={handleSaveToJournal}
+                className="flex-1 min-h-[48px] px-5 rounded-2xl bg-[#C97852] hover:bg-[#B86843] disabled:opacity-65 text-[#FFFBF5] text-sm font-semibold transition inline-flex items-center justify-center gap-2 shadow-sm"
+              >
+                {savedToJournal && !journalDirty ? (
+                  <Check className="w-4 h-4 shrink-0" />
+                ) : (
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                )}
+                <span>{saveButtonLabel}</span>
+              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  className="flex-1 sm:flex-none min-h-[48px] px-4 rounded-2xl bg-[#30231D] dark:bg-[#2E2520] text-[#FFFBF5] text-sm font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5"
+                >
+                  <RotateCcw className="w-4 h-4 shrink-0" />
+                  <span>Brew Again</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('/discover')}
+                  className="flex-1 sm:flex-none min-h-[48px] px-4 rounded-2xl border border-[#30231D]/15 dark:border-[#F5EFE6]/15 text-sm font-semibold whitespace-nowrap"
+                >
+                  Recipes
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* OPTIONAL TASTING NOTES & RATING CARD */}
+          <section className="rounded-3xl bg-[#FFFBF5] dark:bg-[#241D19] border border-[#30231D]/10 dark:border-[#F5EFE6]/10 p-5 sm:p-6 space-y-5">
             <div>
               <h2 className="font-display text-xl font-semibold text-[#30231D] dark:text-[#FFFBF5]">
-                How did it taste?
+                Log Tasting Notes
               </h2>
               <p className="text-xs text-[#8B7C70] mt-0.5">
-                Rate your cup and pick any taste cues for a focused next-brew tip.
+                Optional — rate your cup and pick taste cues for a focused next-brew tip.
               </p>
             </div>
 
@@ -543,7 +700,10 @@ export const LiveBrewPage: React.FC = () => {
                 <button
                   key={star}
                   type="button"
-                  onClick={() => setRating(star)}
+                  onClick={() => {
+                    setRating(star);
+                    if (savedToJournal) setJournalDirty(true);
+                  }}
                   aria-label={`Rate ${star} out of 5 stars`}
                   aria-checked={rating === star}
                   role="radio"
@@ -610,7 +770,10 @@ export const LiveBrewPage: React.FC = () => {
                   id="complete-flavour-notes"
                   type="text"
                   value={flavourNotes}
-                  onChange={(e) => setFlavourNotes(e.target.value)}
+                  onChange={(e) => {
+                    setFlavourNotes(e.target.value);
+                    if (savedToJournal) setJournalDirty(true);
+                  }}
                   placeholder="e.g. Sweet apricot, bergamot, silky finish"
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F0E7] dark:bg-[#2E2520] text-sm focus:outline-none focus:ring-2 focus:ring-[#C97852]"
                 />
@@ -627,7 +790,10 @@ export const LiveBrewPage: React.FC = () => {
                   id="complete-personal-notes"
                   rows={2}
                   value={personalNotes}
-                  onChange={(e) => setPersonalNotes(e.target.value)}
+                  onChange={(e) => {
+                    setPersonalNotes(e.target.value);
+                    if (savedToJournal) setJournalDirty(true);
+                  }}
                   placeholder="How did the drawdown and coffee bed look?"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F0E7] dark:bg-[#2E2520] text-sm focus:outline-none focus:ring-2 focus:ring-[#C97852]"
                 />
@@ -644,57 +810,41 @@ export const LiveBrewPage: React.FC = () => {
                   id="complete-next-change"
                   type="text"
                   value={nextTimeAdjustment}
-                  onChange={(e) => setNextTimeAdjustment(e.target.value)}
+                  onChange={(e) => {
+                    setNextTimeAdjustment(e.target.value);
+                    if (savedToJournal) setJournalDirty(true);
+                  }}
                   placeholder={advice.primaryChange}
                   className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F5F0E7] dark:bg-[#2E2520] text-sm focus:outline-none focus:ring-2 focus:ring-[#C97852]"
                 />
               </div>
             </div>
 
-            {savedToJournal && (
-              <div
-                role="status"
-                className="rounded-xl bg-[#899783]/20 text-[#30231D] dark:text-[#FFFBF5] px-4 py-3 text-sm font-medium flex items-center justify-between gap-3"
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={savedToJournal && !journalDirty}
+                onClick={handleSaveToJournal}
+                className="flex-1 min-h-[48px] px-5 rounded-2xl bg-[#C97852] hover:bg-[#B86843] disabled:opacity-65 text-[#FFFBF5] text-sm font-semibold transition inline-flex items-center justify-center gap-2"
               >
-                <span className="inline-flex items-center gap-2">
-                  <Check className="w-4 h-4 text-[#899783]" />
-                  Saved to your Brewing Journal!
-                </span>
+                {savedToJournal && !journalDirty ? (
+                  <Check className="w-4 h-4 shrink-0" />
+                ) : (
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                )}
+                <span>{saveButtonLabel}</span>
+              </button>
+              {savedToJournal && (
                 <button
                   type="button"
                   onClick={() => navigate('/journal')}
-                  className="text-xs font-semibold text-[#C97852] underline whitespace-nowrap"
+                  className="min-h-[48px] px-4 rounded-2xl border border-[#30231D]/15 dark:border-[#F5EFE6]/15 text-sm font-semibold whitespace-nowrap"
                 >
-                  View Journal
+                  Open Journal
                 </button>
-              </div>
-            )}
-
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={savedToJournal}
-                onClick={handleSaveToJournal}
-                className="flex-1 min-h-[48px] px-5 rounded-2xl bg-[#C97852] hover:bg-[#B86843] disabled:opacity-60 text-[#FFFBF5] text-sm font-semibold transition"
-              >
-                {savedToJournal ? 'Saved to Journal' : 'Save to Journal'}
-              </button>
-              <button
-                type="button"
-                onClick={handleReset}
-                className="min-h-[48px] px-4 rounded-2xl bg-[#30231D] dark:bg-[#2E2520] text-[#FFFBF5] text-sm font-semibold whitespace-nowrap"
-              >
-                Brew Again
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('/discover')}
-                className="min-h-[48px] px-4 rounded-2xl border border-[#30231D]/15 dark:border-[#F5EFE6]/15 text-sm font-semibold whitespace-nowrap"
-              >
-                Try Another Recipe
-              </button>
+              )}
             </div>
-          </div>
+          </section>
         </div>
       </div>
     );
@@ -703,10 +853,36 @@ export const LiveBrewPage: React.FC = () => {
   // ===========================================================================
   // IMMERSIVE FULL-SCREEN LIVE BREWING VIEW (One-handed, no-scroll mobile layout)
   // ===========================================================================
+  const nextStepRequiresTimer = stepRequiresTimer(nextStep ?? undefined);
+  const isRinseOrSetupInactive =
+    snapshot.timerPhase === 'rinse' ||
+    snapshot.timerPhase === 'setup' ||
+    snapshot.isPreparingStep;
+  const isTimerActive =
+    snapshot.status === 'running' &&
+    snapshot.isTimedStep &&
+    !isRinseOrSetupInactive;
+  const isUserPaused = snapshot.status === 'paused' && snapshot.isTimedStep;
+  const timerVisualState = isRinseOrSetupInactive
+    ? 'inactive'
+    : isTimerActive
+    ? 'active'
+    : isUserPaused
+    ? 'paused'
+    : 'ready';
+
   const mainActionLabel = snapshot.isPreparingStep
-    ? 'Ready — Start Pour'
+    ? !nextStep
+      ? 'Finish Setup'
+      : !nextStepRequiresTimer
+      ? 'Next Setup Step'
+      : nextStep.waterToAddGrams > 0
+      ? 'Ready — Start Pour'
+      : 'Ready — Start Timer'
     : snapshot.status === 'idle'
-    ? 'Start Brew'
+    ? currentStep.waterToAddGrams > 0
+      ? 'Start Pour'
+      : 'Start Timer'
     : snapshot.status === 'paused'
     ? 'Resume'
     : snapshot.currentStepIndex === activeRecipe.steps.length - 1
@@ -731,14 +907,107 @@ export const LiveBrewPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <div
-            data-testid="live-total-timer"
-            className="px-3 py-1.5 rounded-xl bg-[#FFFBF5] dark:bg-[#241D19] border border-[#30231D]/10 dark:border-[#F5EFE6]/10 font-mono text-lg sm:text-xl font-semibold tabular-nums text-[#30231D] dark:text-[#FFFBF5]"
-          >
-            {formatTimeMMSS(snapshot.elapsedMs / 1000)}
-          </div>
+          {(() => {
+            const initialStepFillRatio =
+              isRinseOrSetupInactive || snapshot.status === 'idle'
+                ? 0
+                : Math.max(0, Math.min(1, snapshot.stepProgressRatio));
+            const initialArcOffset =
+              TIMER_ARC_CIRCUMFERENCE * (1 - initialStepFillRatio);
 
-          {snapshot.status !== 'idle' && (
+            return (
+              <div
+                data-testid="live-total-timer"
+                data-timer-active={isTimerActive ? 'true' : 'false'}
+                data-timer-state={timerVisualState}
+                data-timer-phase={snapshot.timerPhase}
+                data-countdown-active={snapshot.isCountdownActive ? 'true' : 'false'}
+                title={
+                  isRinseOrSetupInactive
+                    ? 'Timer paused during rinse & setup'
+                    : isUserPaused
+                    ? 'Timer paused'
+                    : 'Live brew timer'
+                }
+                aria-label={
+                  isRinseOrSetupInactive
+                    ? 'Brew timer intentionally paused during rinse and setup'
+                    : `Elapsed brew time ${formatTimeMMSS(snapshot.elapsedMs / 1000)}`
+                }
+                className={`timer-display relative inline-flex items-center justify-center w-[62px] h-[62px] sm:w-[66px] sm:h-[66px] rounded-full font-mono tabular-nums transition-all duration-200 ${
+                  isRinseOrSetupInactive
+                    ? 'bg-[#EFE9DD] dark:bg-[#221B17]/85 text-[#8B7C70] dark:text-[#A99B8E]'
+                    : isTimerActive
+                    ? 'bg-[#FFFBF5] dark:bg-[#241D19] text-[#30231D] dark:text-[#FFFBF5] shadow-xs'
+                    : isUserPaused
+                    ? 'bg-[#FFFBF5]/85 dark:bg-[#241D19]/85 text-[#8B7C70] dark:text-[#C8B9AA]'
+                    : 'bg-[#FFFBF5] dark:bg-[#241D19] text-[#30231D]/80 dark:text-[#F5EFE6]/80'
+                }`}
+              >
+                {/* Circular progress arc filling smoothly as current step duration counts down */}
+                <svg
+                  viewBox="0 0 64 64"
+                  aria-hidden="true"
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                >
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r={TIMER_ARC_RADIUS}
+                    fill="none"
+                    stroke={isRinseOrSetupInactive ? '#899783' : 'currentColor'}
+                    strokeOpacity={isRinseOrSetupInactive ? 0.65 : 0.14}
+                    strokeWidth={isRinseOrSetupInactive ? 2.4 : 3.2}
+                    strokeDasharray={isRinseOrSetupInactive ? '4 4' : undefined}
+                  />
+                  <circle
+                    ref={timerArcRef}
+                    data-testid="timer-progress-arc"
+                    data-progress={initialStepFillRatio.toFixed(3)}
+                    cx="32"
+                    cy="32"
+                    r={TIMER_ARC_RADIUS}
+                    fill="none"
+                    stroke={isUserPaused ? '#E9B96A' : '#C97852'}
+                    strokeWidth="3.4"
+                    strokeLinecap="round"
+                    strokeDasharray={TIMER_ARC_CIRCUMFERENCE.toFixed(2)}
+                    strokeDashoffset={initialArcOffset.toFixed(2)}
+                    transform="rotate(-90 32 32)"
+                    opacity={isRinseOrSetupInactive ? 0 : 1}
+                  />
+                </svg>
+
+                <div className="relative z-10 flex flex-col items-center justify-center leading-none gap-0.5">
+                  {isRinseOrSetupInactive ? (
+                    <TimerOff
+                      aria-hidden="true"
+                      data-testid="timer-inactive-icon"
+                      className="w-3.5 h-3.5 text-[#899783] shrink-0"
+                    />
+                  ) : isUserPaused ? (
+                    <Pause
+                      aria-hidden="true"
+                      className="w-3 h-3 text-[#C97852] shrink-0"
+                    />
+                  ) : (
+                    <Timer
+                      aria-hidden="true"
+                      data-testid="timer-active-icon"
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isTimerActive ? 'text-[#C97852]' : 'text-[#8B7C70]'
+                      }`}
+                    />
+                  )}
+                  <span className="text-[13px] sm:text-sm font-bold tracking-tight">
+                    {formatTimeMMSS(snapshot.elapsedMs / 1000)}
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
+
+          {snapshot.status !== 'idle' && snapshot.isTimedStep && (
             <button
               type="button"
               onClick={handlePauseResume}
@@ -808,6 +1077,30 @@ export const LiveBrewPage: React.FC = () => {
 
           <button
             type="button"
+            onClick={() => {
+              setVibrationEnabled((v) => {
+                const next = !v;
+                updatePreferences({ vibrationEnabled: next });
+                if (next) {
+                  platformAdapter.triggerHaptic('step', true);
+                }
+                return next;
+              });
+            }}
+            aria-label={
+              vibrationEnabled ? 'Disable haptic vibration' : 'Enable haptic vibration'
+            }
+            aria-pressed={vibrationEnabled}
+            className={`min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center ${
+              vibrationEnabled
+                ? 'text-[#C97852] bg-[#C97852]/10'
+                : 'text-[#8B7C70] bg-transparent'
+            }`}
+          >
+            <Vibrate className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setSoundEnabled((v) => !v)}
             aria-label={soundEnabled ? 'Mute sound alerts' : 'Enable sound alerts'}
             className={`min-h-[34px] min-w-[34px] rounded-lg flex items-center justify-center ${
@@ -855,7 +1148,7 @@ export const LiveBrewPage: React.FC = () => {
           {activeRecipe.steps.map((s, idx) => {
             const done = idx < snapshot.currentStepIndex;
             const current = idx === snapshot.currentStepIndex;
-            const weight = s.type === 'prepare' ? 8 : Math.max(10, s.durationSec);
+            const weight = !stepRequiresTimer(s) ? 8 : Math.max(10, s.durationSec);
             return (
               <div
                 key={`${recipeSignature}-${s.id}`}
@@ -940,10 +1233,15 @@ export const LiveBrewPage: React.FC = () => {
               Step {snapshot.currentStepIndex + 1} of {activeRecipe.steps.length} ·{' '}
               {currentStep.title}
             </span>
-            {currentStep.durationSec > 0 && (
-              <span className="font-mono tabular-nums text-[#8B7C70] shrink-0">
+            {!snapshot.isPreparingStep && currentStep.durationSec > 0 && (
+              <span
+                data-testid="step-countdown"
+                className="font-mono tabular-nums text-[#8B7C70] shrink-0"
+              >
                 {snapshot.awaitingManualConfirmation
                   ? 'Ready to advance'
+                  : snapshot.status === 'idle'
+                  ? formatTimeMMSS(currentStep.durationSec)
                   : `${formatTimeMMSS(snapshot.stepRemainingMs / 1000)} left`}
               </span>
             )}
